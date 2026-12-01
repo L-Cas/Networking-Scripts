@@ -1,0 +1,1784 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+Bridge v8 — Data Jack Mapper + Universal Collector migration builder
+===================================================================
+
+Purpose
+-------
+Bridge an OLD/live switch stack to a NEW switch stack during a refresh.
+
+Inputs
+------
+1. Data Jack Mapper workbook (.xlsx)
+   - NEW/destination stack mapping.
+   - Expected sheets: Filled and Unfilled.
+   - Filled ties a Data Jack (BracketedJack) to the NEW Interface.
+
+2. Netmiko Universal Collector collection (.json or .txt containing JSON)
+   - OLD/source live switch state.
+   - Schema-aware: validates netmiko_universal_collection device_collection records.
+   - Discovers required/optional command capabilities from commands[] by normalized aliases.
+   - Requires a full running-config; filtered/partial forms are intentionally rejected.
+   - Uses show interfaces status, show interfaces description, and show vlan brief when present.
+   - Supports a single device_collection or a bundle/list containing multiple device collections.
+
+Output
+------
+A migration-focused workbook similar in spirit to Snapshot-to-Room, with:
+- Port Config       Primary editable migration work surface.
+- VLAN Creation     VLAN creation/reference commands.
+- VLAN Templates    Config templates learned from OLD interfaces.
+- Old Unmapped      OLD jack-bearing ports not present in the mapper.
+- Old No Jack       OLD physical ports with no detectable data jack.
+- New Unfilled      Free/unfilled NEW mapper interfaces.
+- Conflicts         Unmatched/duplicate mappings requiring review.
+- Collisions        Jack count audit on both sides.
+- Collector Meta    Collector/device summary.
+- Read Me           Workflow and safety notes.
+
+Design principle
+----------------
+The NEW/mapped interface is the destination and the OLD/collector interface
+is the source. The bridge joins them by normalized Data Jack number and uses
+OLD VLAN/config state to pre-stage the NEW port.
+
+Requires
+--------
+    pip install openpyxl
+
+No network changes are made by this script. It only creates an Excel workbook.
+"""
+
+from __future__ import annotations
+
+import collections
+import hashlib
+import json
+import re
+import traceback
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from openpyxl import Workbook, load_workbook
+from openpyxl.formatting.rule import FormulaRule
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.datavalidation import DataValidation
+from openpyxl.workbook.defined_name import DefinedName
+
+APP_TITLE = "Bridge v8 — Schema-Aware Mapper + Universal Collector"
+
+# ---------------------------------------------------------------------------
+# Generic helpers
+# ---------------------------------------------------------------------------
+
+
+def nz(value: Any) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if text.lower() in {"none", "nan"}:
+        return ""
+    return text
+
+
+def safe_int(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    s = str(value).strip()
+    if re.fullmatch(r"[-+]?\d+\.0+", s):
+        s = s.split(".", 1)[0]
+    try:
+        return int(s)
+    except Exception:
+        return None
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8", errors="replace")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Data jack helpers
+# ---------------------------------------------------------------------------
+
+# Intentionally supports single/double-digit jacks as well as larger values.
+_JACK_BRACKET_RE = re.compile(r"\[\s*0*(\d{1,6})\s*[dD]?\s*\]")
+_JACK_TOKEN_D_RE = re.compile(r"(?<![A-Za-z0-9])0*(\d{1,6})\s*[dD](?![A-Za-z0-9])")
+_JACK_DIGITS_RE = re.compile(r"^\s*0*(\d{1,6})\s*$")
+
+
+def jack_digits(value: Any) -> Optional[int]:
+    """Return the numeric identity of a jack, independent of padding/brackets."""
+    if value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+
+    s = str(value).strip()
+    if re.fullmatch(r"0*\d+\.0+", s):
+        s = s.split(".", 1)[0]
+
+    m = _JACK_BRACKET_RE.search(s)
+    if m:
+        return int(m.group(1))
+    m = _JACK_TOKEN_D_RE.search(s)
+    if m:
+        return int(m.group(1))
+    m = _JACK_DIGITS_RE.match(s)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def normalized_jack(value: Any, pad: int = 4) -> str:
+    j = jack_digits(value)
+    return f"[{j:0{pad}d}D]" if j is not None else ""
+
+
+def strip_jack_from_desc(desc: Any) -> str:
+    """Remove a detected data-jack token but preserve the rest of a description."""
+    s = nz(desc)
+    if not s:
+        return ""
+    s = _JACK_BRACKET_RE.sub(" ", s)
+    s = _JACK_TOKEN_D_RE.sub(" ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"^[\-–—:|]+\s*", "", s)
+    s = re.sub(r"\s*[\-–—:|]+$", "", s)
+    return s.strip()
+
+
+# ---------------------------------------------------------------------------
+# Interface helpers
+# ---------------------------------------------------------------------------
+
+_INTERFACE_PREFIXES = [
+    ("TwentyFiveGigabitEthernet", "Twe"),
+    ("FortyGigabitEthernet", "Fo"),
+    ("HundredGigE", "Hu"),
+    ("HundredGigabitEthernet", "Hu"),
+    ("FiveGigabitEthernet", "Fi"),
+    ("TenGigabitEthernet", "Te"),
+    ("GigabitEthernet", "Gi"),
+    ("FastEthernet", "Fa"),
+    ("Port-channel", "Po"),
+    ("Port-Channel", "Po"),
+    ("Loopback", "Lo"),
+    ("Vlan", "Vl"),
+]
+
+
+def canonical_iface(value: Any) -> str:
+    """Normalize common Cisco long interface names to stable short names."""
+    s = nz(value).replace(" ", "")
+    if not s:
+        return ""
+    for long_name, short_name in _INTERFACE_PREFIXES:
+        if s.lower().startswith(long_name.lower()):
+            return short_name + s[len(long_name):]
+
+    # Normalize already-short variants/case.
+    m = re.match(r"(?i)^(fa|gi|fi|te|twe|fo|hu|po|vl|lo)(.+)$", s)
+    if m:
+        p = m.group(1).lower()
+        mapping = {
+            "fa": "Fa", "gi": "Gi", "fi": "Fi", "te": "Te", "twe": "Twe",
+            "fo": "Fo", "hu": "Hu", "po": "Po", "vl": "Vl", "lo": "Lo",
+        }
+        return mapping[p] + m.group(2)
+    return s
+
+
+def is_physical_iface(value: Any) -> bool:
+    s = canonical_iface(value)
+    return bool(re.match(r"^(?:Fa|Gi|Fi|Te|Twe|Fo|Hu)\d", s, flags=re.I))
+
+
+def interface_sort_key(value: Any) -> str:
+    s = canonical_iface(value)
+    if not s:
+        return "999|9999|9999|9999|9999|"
+    m = re.match(r"^([A-Za-z]+)(.*)$", s)
+    prefix = (m.group(1) if m else s).lower()
+    order = {
+        "fa": 10, "gi": 20, "fi": 30, "te": 40, "twe": 50,
+        "fo": 60, "hu": 70, "po": 80, "vl": 90, "lo": 100,
+    }.get(prefix, 500)
+    nums = [int(x) for x in re.findall(r"\d+", s)]
+    nums = (nums + [0, 0, 0, 0])[:4]
+    return f"{nums[0]:04d}|{nums[1]:04d}|{nums[2]:04d}|{nums[3]:04d}|{order:03d}|{s}"
+
+
+# ---------------------------------------------------------------------------
+# Config parsing helpers
+# ---------------------------------------------------------------------------
+
+
+def clean_config_no_desc(lines_or_text: Any) -> str:
+    """Normalize an interface configuration body, excluding description/interface/! lines."""
+    if isinstance(lines_or_text, str):
+        lines = lines_or_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    else:
+        lines = list(lines_or_text or [])
+
+    out: List[str] = []
+    for raw in lines:
+        line = str(raw).rstrip()
+        stripped = line.strip()
+        if not stripped or stripped == "!":
+            continue
+        if re.match(r"(?i)^interface\s+", stripped):
+            continue
+        if re.match(r"(?i)^description(?:\s|$)", stripped):
+            continue
+        out.append(stripped)
+    return "\n".join(out).strip()
+
+
+def config_hash(config_no_desc: str) -> str:
+    c = clean_config_no_desc(config_no_desc)
+    return sha256_text(c) if c else ""
+
+
+def extract_description_from_body(body: Iterable[str]) -> str:
+    for line in body:
+        m = re.match(r"(?i)^\s*description\s+(.+?)\s*$", str(line))
+        if m:
+            return m.group(1).strip()
+    return ""
+
+
+def infer_mode(config: str, status_vlan: str = "") -> str:
+    t = (config or "").lower()
+    if re.search(r"(?im)^\s*no\s+switchport\s*$", config or ""):
+        return "routed"
+    if re.search(r"(?im)^\s*switchport\s+mode\s+trunk\s*$", config or ""):
+        return "trunk"
+    if re.search(r"(?im)^\s*switchport\s+mode\s+access\s*$", config or ""):
+        return "access"
+    if "channel-group" in t or "port-channel" in t:
+        return "port-channel"
+    if safe_int(status_vlan) is not None:
+        return "access"
+    if nz(status_vlan).lower() == "trunk":
+        return "trunk"
+    return ""
+
+
+def extract_access_vlan(config: str, status_vlan: str = "") -> Optional[int]:
+    m = re.search(r"(?im)^\s*switchport\s+access\s+vlan\s+(\d+)\s*$", config or "")
+    if m:
+        return int(m.group(1))
+    v = safe_int(status_vlan)
+    if v is not None:
+        return v
+    if re.search(r"(?im)^\s*switchport\s+mode\s+access\s*$", config or ""):
+        return 1
+    return None
+
+
+def extract_voice_vlan(config: str) -> Optional[int]:
+    m = re.search(r"(?im)^\s*switchport\s+voice\s+vlan\s+(\d+)\s*$", config or "")
+    return int(m.group(1)) if m else None
+
+
+def extract_native_vlan(config: str) -> str:
+    m = re.search(r"(?im)^\s*switchport\s+trunk\s+native\s+vlan\s+(\d+)\s*$", config or "")
+    return m.group(1) if m else ""
+
+
+def extract_allowed_vlans(config: str) -> str:
+    # Capture the common one-line form. Preserve the command's value as-is.
+    m = re.search(r"(?im)^\s*switchport\s+trunk\s+allowed\s+vlan\s+(.+?)\s*$", config or "")
+    return m.group(1).strip() if m else ""
+
+
+def parse_interface_blocks(run_text: str) -> Dict[str, List[str]]:
+    """Parse Cisco running-config interface blocks keyed by canonical interface."""
+    blocks: Dict[str, List[str]] = {}
+    current: Optional[str] = None
+    body: List[str] = []
+
+    def flush() -> None:
+        nonlocal current, body
+        if current:
+            blocks[current] = list(body)
+        current = None
+        body = []
+
+    for raw in (run_text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw.rstrip("\n")
+        m = re.match(r"^interface\s+(.+?)\s*$", line, flags=re.I)
+        if m:
+            flush()
+            current = canonical_iface(m.group(1))
+            body = []
+            continue
+        if current is not None:
+            if line.strip() == "!":
+                flush()
+            else:
+                body.append(line)
+    flush()
+    return blocks
+
+
+def parse_show_interfaces_description(text: str) -> Dict[str, Dict[str, str]]:
+    out: Dict[str, Dict[str, str]] = {}
+    for raw in (text or "").splitlines():
+        line = raw.rstrip()
+        if not line.strip():
+            continue
+        if re.match(r"(?i)^interface\s+status\s+protocol\s+description", line.strip()):
+            continue
+        # IOS: Interface  Status  Protocol  Description
+        m = re.match(r"^\s*(\S+)\s+(up|down|admin down|deleted|reset|testing|unknown)\s+(up|down|administratively down|unknown)\s*(.*)$", line, re.I)
+        if not m:
+            # Fixed-spacing fallback, tolerant of uncommon status wording.
+            parts = re.split(r"\s{2,}", line.strip(), maxsplit=3)
+            if len(parts) >= 3 and re.search(r"\d", parts[0]):
+                iface = canonical_iface(parts[0])
+                out[iface] = {
+                    "status": nz(parts[1]),
+                    "protocol": nz(parts[2]),
+                    "description": nz(parts[3]) if len(parts) > 3 else "",
+                }
+            continue
+        iface = canonical_iface(m.group(1))
+        out[iface] = {
+            "status": nz(m.group(2)),
+            "protocol": nz(m.group(3)),
+            "description": nz(m.group(4)),
+        }
+    return out
+
+
+def _header_positions(header: str, names: List[str]) -> Dict[str, int]:
+    lower = header.lower()
+    positions: Dict[str, int] = {}
+    cursor = 0
+    for name in names:
+        idx = lower.find(name.lower(), cursor)
+        if idx >= 0:
+            positions[name] = idx
+            cursor = idx + len(name)
+    return positions
+
+
+def parse_show_interfaces_status(text: str) -> Dict[str, Dict[str, str]]:
+    """Parse show interfaces status using header column positions when available."""
+    lines = (text or "").splitlines()
+    header_index = None
+    positions: Dict[str, int] = {}
+    names = ["Port", "Name", "Status", "Vlan", "Duplex", "Speed", "Type"]
+
+    for i, raw in enumerate(lines):
+        line = raw.rstrip("\n")
+        if re.search(r"(?i)\bport\b", line) and re.search(r"(?i)\bstatus\b", line) and re.search(r"(?i)\bvlan\b", line):
+            p = _header_positions(line, names)
+            if all(k in p for k in ["Port", "Name", "Status", "Vlan"]):
+                header_index = i
+                positions = p
+                break
+
+    out: Dict[str, Dict[str, str]] = {}
+    if header_index is not None:
+        sorted_cols = sorted([(pos, name) for name, pos in positions.items()])
+        for raw in lines[header_index + 1:]:
+            line = raw.rstrip("\n")
+            if not line.strip() or re.match(r"^\s*-+", line):
+                continue
+            fields: Dict[str, str] = {}
+            for idx, (start, name) in enumerate(sorted_cols):
+                end = sorted_cols[idx + 1][0] if idx + 1 < len(sorted_cols) else None
+                fields[name.lower()] = line[start:end].strip() if start < len(line) else ""
+            iface_raw = fields.get("port", "")
+            if not iface_raw or not re.search(r"\d", iface_raw):
+                continue
+            iface = canonical_iface(iface_raw)
+            out[iface] = {
+                "name": fields.get("name", ""),
+                "status": fields.get("status", ""),
+                "vlan": fields.get("vlan", ""),
+                "duplex": fields.get("duplex", ""),
+                "speed": fields.get("speed", ""),
+                "type": fields.get("type", ""),
+            }
+        if out:
+            return out
+
+    # Fallback for common IOS text if headers are unusual or absent.
+    status_words = (
+        "connected", "notconnect", "disabled", "err-disabled", "inactive",
+        "monitoring", "sfpAbsent", "linkFlapErrDisabled", "secure-shutdown",
+    )
+    status_alt = "|".join(re.escape(x) for x in status_words)
+    pat = re.compile(rf"^\s*(\S+)\s+(.*?)\s+({status_alt})\s+(\S+)\s+(\S+)\s+(\S+)\s*(.*)$", re.I)
+    for raw in lines:
+        m = pat.match(raw.rstrip())
+        if not m:
+            continue
+        iface = canonical_iface(m.group(1))
+        out[iface] = {
+            "name": nz(m.group(2)), "status": nz(m.group(3)), "vlan": nz(m.group(4)),
+            "duplex": nz(m.group(5)), "speed": nz(m.group(6)), "type": nz(m.group(7)),
+        }
+    return out
+
+
+def parse_show_vlan_brief(text: str) -> Dict[int, str]:
+    vlan_map: Dict[int, str] = {}
+    for raw in (text or "").splitlines():
+        line = raw.rstrip()
+        m = re.match(r"^\s*(\d+)\s+(.+?)\s+(active|act/lshut|suspend)\b", line, re.I)
+        if m:
+            vlan_map[int(m.group(1))] = m.group(2).strip()
+    return vlan_map
+
+
+def hostname_from_run(run_text: str) -> str:
+    m = re.search(r"(?im)^hostname\s+(\S+)\s*$", run_text or "")
+    return m.group(1).strip() if m else ""
+
+
+# ---------------------------------------------------------------------------
+# Universal Collector parsing — schema-aware command adapter
+# ---------------------------------------------------------------------------
+
+SUPPORTED_SCHEMA_NAME = "netmiko_universal_collection"
+SUPPORTED_SCHEMA_MAJOR = 1
+PREFERRED_SCHEMA_VERSION = "1.0"
+
+# Bridge depends on capabilities, not collector profile names. Add aliases here
+# if future platforms/command styles need to be recognized.
+COMMAND_CAPABILITIES: Dict[str, Dict[str, Any]] = {
+    "running_config": {
+        "label": "Running Config",
+        "required": True,
+        "aliases": [
+            "show running-config",
+            "show running config",
+            "show run",
+            "sh running-config",
+            "sh running config",
+            "sh run",
+        ],
+    },
+    "interface_status": {
+        "label": "Interface Status",
+        "required": False,
+        "aliases": [
+            "show interfaces status",
+            "show interface status",
+            "show int status",
+            "show int stat",
+            "sh interfaces status",
+            "sh interface status",
+            "sh int status",
+            "sh int stat",
+        ],
+    },
+    "interface_description": {
+        "label": "Interface Descriptions",
+        "required": False,
+        "aliases": [
+            "show interfaces description",
+            "show interface description",
+            "show interfaces desc",
+            "show interface desc",
+            "show int description",
+            "show int desc",
+            "sh interfaces description",
+            "sh interface description",
+            "sh int description",
+            "sh int desc",
+        ],
+    },
+    "vlan_brief": {
+        "label": "VLAN Database",
+        "required": False,
+        "aliases": [
+            "show vlan brief",
+            "show vlan",
+            "sh vlan brief",
+            "sh vlan",
+        ],
+    },
+}
+
+
+def normalize_cli_command(value: Any) -> str:
+    """Normalize harmless CLI spelling/spacing differences for capability lookup."""
+    s = nz(value).lower().strip()
+    s = re.sub(r"^do\s+", "", s)
+    s = re.sub(r"\s+", " ", s)
+    s = re.sub(r"\s*\|\s*", " | ", s)
+    s = re.sub(r"\s*>\s*", " > ", s)
+    return s.strip()
+
+
+def command_is_filtered_or_partial(command: Any) -> bool:
+    """Reject filtered/redirected forms when Bridge expects the full show output."""
+    s = normalize_cli_command(command)
+    if not s:
+        return False
+    # Pipes/redirects can silently remove data Bridge needs. Semicolons are also
+    # treated as multi-command/partial input and are never accepted as a source.
+    return " | " in s or " > " in s or ";" in s
+
+
+def command_succeeded(item: dict) -> bool:
+    """Interpret Schema 1.0 status/success fields without requiring both."""
+    success = item.get("success")
+    status = nz(item.get("status")).lower()
+    if success is False:
+        return False
+    if status in {"cli_error", "timeout", "execution_error", "failed", "error"}:
+        return False
+    if success is True or status == "success":
+        return True
+    # Be tolerant of additive/future records that omit one or both flags.
+    return item.get("output") is not None
+
+
+@dataclass
+class CommandResolution:
+    capability: str
+    label: str
+    required: bool
+    found: bool = False
+    usable: bool = False
+    matched_command: str = ""
+    output: str = ""
+    reason: str = ""
+    rejected_commands: str = ""
+
+
+def validate_collection_schema(collection: dict) -> Tuple[str, str, str, List[str]]:
+    """Validate the stable Universal Collector contract Bridge actually consumes."""
+    schema_name = nz(collection.get("schema_name"))
+    schema_version = nz(collection.get("schema_version"))
+    document_type = nz(collection.get("document_type"))
+    warnings: List[str] = []
+
+    if schema_name != SUPPORTED_SCHEMA_NAME:
+        raise ValueError(
+            f"Unsupported collector schema_name '{schema_name or '(missing)'}'. "
+            f"Bridge expects '{SUPPORTED_SCHEMA_NAME}'."
+        )
+    if document_type != "device_collection":
+        raise ValueError(
+            f"Unsupported document_type '{document_type or '(missing)'}'. "
+            "Bridge needs a Universal Collector device_collection JSON, not a schema definition or summary document."
+        )
+    if not isinstance(collection.get("commands"), list):
+        raise ValueError("Collector device_collection is missing the required commands[] list.")
+
+    m = re.match(r"^(\d+)(?:\.(\d+))?", schema_version)
+    if not m:
+        raise ValueError(f"Invalid or missing schema_version '{schema_version or '(missing)'}'.")
+    major = int(m.group(1))
+    if major != SUPPORTED_SCHEMA_MAJOR:
+        raise ValueError(
+            f"Unsupported Universal Collector schema version {schema_version}. "
+            f"Bridge v8 supports schema major {SUPPORTED_SCHEMA_MAJOR}.x."
+        )
+    if schema_version != PREFERRED_SCHEMA_VERSION:
+        warnings.append(
+            f"Schema {schema_version} is not the preferred {PREFERRED_SCHEMA_VERSION}, "
+            f"but it shares supported major version {SUPPORTED_SCHEMA_MAJOR}; continuing with the stable fields."
+        )
+
+    return schema_name, schema_version, document_type, warnings
+
+
+def discover_device_collections(obj: Any) -> List[dict]:
+    """Find embedded Universal Collector device_collection records without assuming a profile/layout."""
+    found: List[dict] = []
+    seen: set[int] = set()
+
+    def walk(node: Any, depth: int = 0) -> None:
+        if depth > 10:
+            return
+        if isinstance(node, dict):
+            ident = id(node)
+            if ident in seen:
+                return
+            seen.add(ident)
+
+            if (
+                nz(node.get("schema_name")) == SUPPORTED_SCHEMA_NAME
+                and nz(node.get("document_type")) == "device_collection"
+                and isinstance(node.get("commands"), list)
+            ):
+                found.append(node)
+                return
+
+            for key, value in node.items():
+                if key == "commands":
+                    continue
+                if isinstance(value, (dict, list)):
+                    walk(value, depth + 1)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item, depth + 1)
+
+    walk(obj)
+    return found
+
+
+def resolve_command_capabilities(collection: dict) -> Dict[str, CommandResolution]:
+    """Resolve Bridge capabilities from commands[] using aliases, status, and safety checks."""
+    command_items = [x for x in (collection.get("commands", []) or []) if isinstance(x, dict)]
+    results: Dict[str, CommandResolution] = {}
+
+    # Pre-normalize aliases once per capability.
+    alias_sets: Dict[str, List[str]] = {
+        key: [normalize_cli_command(a) for a in spec["aliases"]]
+        for key, spec in COMMAND_CAPABILITIES.items()
+    }
+
+    for key, spec in COMMAND_CAPABILITIES.items():
+        resolution = CommandResolution(
+            capability=key,
+            label=str(spec["label"]),
+            required=bool(spec["required"]),
+        )
+        rejected: List[str] = []
+        matches: List[Tuple[int, int, dict]] = []
+
+        for idx, item in enumerate(command_items):
+            raw_command = nz(item.get("command"))
+            norm_command = normalize_cli_command(raw_command)
+            if not raw_command:
+                continue
+
+            # A filtered form starts with a known alias but is not allowed to
+            # satisfy that capability because its output may be incomplete.
+            base_before_filter = re.split(r"\s+[|>]\s+|;", norm_command, maxsplit=1)[0].strip()
+            alias_rank = None
+            for rank, alias in enumerate(alias_sets[key]):
+                if norm_command == alias:
+                    alias_rank = rank
+                    break
+                if command_is_filtered_or_partial(raw_command) and base_before_filter == alias:
+                    rejected.append(f"{raw_command} (filtered/partial)")
+                    resolution.found = True
+                    alias_rank = None
+                    break
+            if alias_rank is None:
+                continue
+
+            resolution.found = True
+            if command_is_filtered_or_partial(raw_command):
+                rejected.append(f"{raw_command} (filtered/partial)")
+                continue
+            if not command_succeeded(item):
+                status = nz(item.get("status")) or "unsuccessful"
+                rejected.append(f"{raw_command} ({status})")
+                continue
+
+            output = item.get("output")
+            output_text = "" if output is None else str(output)
+            if not output_text.strip():
+                rejected.append(f"{raw_command} (empty output)")
+                continue
+
+            # Prefer the most canonical alias, then earliest sequence/order.
+            sequence = safe_int(item.get("sequence"))
+            seq_rank = sequence if sequence is not None else idx + 100000
+            matches.append((alias_rank, seq_rank, item))
+
+        if matches:
+            matches.sort(key=lambda x: (x[0], x[1]))
+            best = matches[0][2]
+            resolution.usable = True
+            resolution.matched_command = nz(best.get("command"))
+            resolution.output = str(best.get("output") or "")
+            resolution.reason = "matched"
+        else:
+            resolution.usable = False
+            if rejected:
+                resolution.reason = "matching command(s) found but unusable"
+            else:
+                resolution.reason = "not captured"
+
+        resolution.rejected_commands = "; ".join(dict.fromkeys(rejected))
+        results[key] = resolution
+
+    return results
+
+
+@dataclass
+class OldPort:
+    source_device: str
+    interface: str
+    description: str
+    status: str
+    status_vlan: str
+    access_vlan: Optional[int]
+    voice_vlan: Optional[int]
+    mode: str
+    native_vlan: str
+    allowed_vlans: str
+    duplex: str
+    speed: str
+    media_type: str
+    config_no_desc: str
+    config_hash: str
+    jack_key: Optional[int]
+
+
+@dataclass
+class CollectorMeta:
+    source_device: str
+    device_name: str
+    hostname: str
+    ip: str
+    location: str
+    role: str
+    collector_version: str
+    profile_name: str
+    collection_id: str
+    connection_status: str
+    command_count: int
+    schema_name: str
+    schema_version: str
+    document_type: str
+    running_config_command: str
+    interface_status_command: str
+    interface_description_command: str
+    vlan_command: str
+    missing_optional: str
+    rejected_candidates: str
+    ignored_command_count: int
+    schema_warnings: str
+
+
+def _collection_identity(collection: dict) -> str:
+    device = collection.get("device") or {}
+    connection = collection.get("connection") or {}
+    return (
+        nz(device.get("name"))
+        or nz(connection.get("detected_prompt")).rstrip("#>")
+        or nz(device.get("ip"))
+        or "Collector Device"
+    )
+
+
+def parse_collection(collection: dict, status_cb=None) -> Tuple[List[OldPort], Dict[int, str], CollectorMeta]:
+    schema_name, schema_version, document_type, schema_warnings = validate_collection_schema(collection)
+    resolved = resolve_command_capabilities(collection)
+
+    device_label = _collection_identity(collection)
+    run_res = resolved["running_config"]
+    if not run_res.usable:
+        detail = f" Rejected candidates: {run_res.rejected_commands}." if run_res.rejected_commands else ""
+        raise ValueError(
+            f"{device_label}: a full running-config capture is required, but no usable command was found."
+            f"{detail} Capture one of: {', '.join(COMMAND_CAPABILITIES['running_config']['aliases'][:3])}."
+        )
+
+    if status_cb:
+        status_cb(f"  Device: {device_label}")
+        status_cb(f"    Schema: {schema_name} {schema_version} ({document_type})")
+        for warning in schema_warnings:
+            status_cb(f"    WARNING: {warning}")
+        for key in ["running_config", "interface_status", "interface_description", "vlan_brief"]:
+            res = resolved[key]
+            marker = "OK" if res.usable else ("REQUIRED" if res.required else "optional")
+            if res.usable:
+                status_cb(f"    [{marker}] {res.label}: {res.matched_command}")
+            else:
+                extra = f" — {res.rejected_commands}" if res.rejected_commands else ""
+                status_cb(f"    [{marker}] {res.label}: {res.reason}{extra}")
+
+    run = run_res.output
+    status_text = resolved["interface_status"].output if resolved["interface_status"].usable else ""
+    desc_text = resolved["interface_description"].output if resolved["interface_description"].usable else ""
+    vlan_text = resolved["vlan_brief"].output if resolved["vlan_brief"].usable else ""
+
+    blocks = parse_interface_blocks(run)
+    statuses = parse_show_interfaces_status(status_text)
+    descriptions = parse_show_interfaces_description(desc_text)
+    vlan_map = parse_show_vlan_brief(vlan_text)
+
+    device = collection.get("device") or {}
+    connection = collection.get("connection") or {}
+    collector = collection.get("collector") or {}
+    coll = collection.get("collection") or {}
+    profile = coll.get("profile") or {}
+
+    host = hostname_from_run(run)
+    prompt = nz(connection.get("detected_prompt")).rstrip("#>")
+    source_device = host or prompt or nz(device.get("name")) or nz(device.get("ip")) or "Collector Device"
+
+    missing_optional = [
+        res.label for key, res in resolved.items()
+        if not res.required and not res.usable
+    ]
+    rejected_candidates = [
+        f"{res.label}: {res.rejected_commands}"
+        for res in resolved.values() if res.rejected_commands
+    ]
+    matched_commands = {res.matched_command for res in resolved.values() if res.usable and res.matched_command}
+    total_commands = len(collection.get("commands", []) or [])
+    ignored_count = max(0, total_commands - len(matched_commands))
+
+    meta = CollectorMeta(
+        source_device=source_device,
+        device_name=nz(device.get("name")),
+        hostname=host,
+        ip=nz(device.get("ip")),
+        location=nz(device.get("location")),
+        role=nz(device.get("role")),
+        collector_version=nz(collector.get("version")),
+        profile_name=nz(profile.get("name")),
+        collection_id=nz(coll.get("collection_id")),
+        connection_status=nz(connection.get("status")),
+        command_count=total_commands,
+        schema_name=schema_name,
+        schema_version=schema_version,
+        document_type=document_type,
+        running_config_command=resolved["running_config"].matched_command,
+        interface_status_command=resolved["interface_status"].matched_command,
+        interface_description_command=resolved["interface_description"].matched_command,
+        vlan_command=resolved["vlan_brief"].matched_command,
+        missing_optional=", ".join(missing_optional),
+        rejected_candidates=" | ".join(rejected_candidates),
+        ignored_command_count=ignored_count,
+        schema_warnings=" | ".join(schema_warnings),
+    )
+
+    all_ifaces = set(blocks) | set(statuses) | set(descriptions)
+    old_ports: List[OldPort] = []
+
+    for iface in sorted(all_ifaces, key=interface_sort_key):
+        if not is_physical_iface(iface):
+            continue
+        body = blocks.get(iface, [])
+        cfg = clean_config_no_desc(body)
+        stat = statuses.get(iface, {})
+        desc_info = descriptions.get(iface, {})
+        description = nz(desc_info.get("description")) or extract_description_from_body(body) or nz(stat.get("name"))
+        status = nz(stat.get("status")) or nz(desc_info.get("status"))
+        status_vlan = nz(stat.get("vlan"))
+        access_vlan = extract_access_vlan(cfg, status_vlan)
+        voice_vlan = extract_voice_vlan(cfg)
+        mode = infer_mode(cfg, status_vlan)
+        jack = jack_digits(description)
+
+        old_ports.append(OldPort(
+            source_device=source_device,
+            interface=canonical_iface(iface),
+            description=description,
+            status=status,
+            status_vlan=status_vlan,
+            access_vlan=access_vlan,
+            voice_vlan=voice_vlan,
+            mode=mode,
+            native_vlan=extract_native_vlan(cfg),
+            allowed_vlans=extract_allowed_vlans(cfg),
+            duplex=nz(stat.get("duplex")),
+            speed=nz(stat.get("speed")),
+            media_type=nz(stat.get("type")),
+            config_no_desc=cfg,
+            config_hash=config_hash(cfg),
+            jack_key=jack,
+        ))
+
+    return old_ports, vlan_map, meta
+
+
+def read_collector_json(path: str, status_cb=None) -> Tuple[List[OldPort], Dict[int, str], List[CollectorMeta]]:
+    with open(path, "r", encoding="utf-8-sig") as f:
+        root = json.load(f)
+
+    # Give a more useful message for the common mistake of selecting the schema
+    # definition itself rather than an actual device collection.
+    if isinstance(root, dict) and "device_collection" in root and nz(root.get("status")) == "frozen":
+        raise ValueError(
+            "This appears to be the Universal Collection schema definition, not a captured device_collection. "
+            "Select the JSON created for the actual switch collection."
+        )
+
+    collections_found = discover_device_collections(root)
+    if not collections_found:
+        root_type = nz(root.get("document_type")) if isinstance(root, dict) else ""
+        if root_type == "collection_manifest":
+            raise ValueError(
+                "A collection_manifest was selected. Bridge v8 currently needs the actual device_collection JSON "
+                "for the old switch/stack so it can read commands[].output."
+            )
+        raise ValueError(
+            "No Universal Collector device_collection was found. Expected schema_name "
+            f"'{SUPPORTED_SCHEMA_NAME}', document_type 'device_collection', and a commands[] list."
+        )
+
+    all_ports: List[OldPort] = []
+    merged_vlans: Dict[int, str] = {}
+    metas: List[CollectorMeta] = []
+    for collection in collections_found:
+        ports, vlan_map, meta = parse_collection(collection, status_cb=status_cb)
+        all_ports.extend(ports)
+        metas.append(meta)
+        for vlan, name in vlan_map.items():
+            if vlan not in merged_vlans or (not merged_vlans[vlan] and name):
+                merged_vlans[vlan] = name
+
+    if status_cb:
+        total_ignored = sum(m.ignored_command_count for m in metas)
+        status_cb(f"  Command adapter ignored {total_ignored} unrelated command record(s).")
+
+    return all_ports, merged_vlans, metas
+
+
+# ---------------------------------------------------------------------------
+# Data Jack Mapper parsing
+# ---------------------------------------------------------------------------
+
+
+def worksheet_rows_as_dicts(ws) -> List[dict]:
+    rows = list(ws.iter_rows(values_only=True))
+    if not rows:
+        return []
+    headers = [nz(x) for x in rows[0]]
+    out: List[dict] = []
+    for row in rows[1:]:
+        if all(v is None or nz(v) == "" for v in row):
+            continue
+        record = {}
+        for idx, header in enumerate(headers):
+            if header:
+                record[header] = row[idx] if idx < len(row) else None
+        out.append(record)
+    return out
+
+
+@dataclass
+class MappedPort:
+    stack: str
+    member: str
+    port: str
+    interface: str
+    bracketed_jack: str
+    side: str
+    panel: str
+    mapper_desc: str
+    mapper_vlan: str
+    mapper_config: str
+    reserved: str
+    jack_key: Optional[int]
+    sheet_source: str
+
+
+def parse_mapper_record(row: dict, sheet_source: str) -> MappedPort:
+    interface = canonical_iface(row.get("Interface"))
+    jack_raw = nz(row.get("BracketedJack"))
+    return MappedPort(
+        stack=nz(row.get("Stack")),
+        member=nz(row.get("Member")),
+        port=nz(row.get("Port")),
+        interface=interface,
+        bracketed_jack=jack_raw,
+        side=nz(row.get("Side")),
+        panel=nz(row.get("Panel")),
+        mapper_desc=nz(row.get("Desc")),
+        mapper_vlan=nz(row.get("VLAN")),
+        mapper_config=nz(row.get("Config")),
+        reserved=nz(row.get("Reserved")),
+        jack_key=jack_digits(jack_raw),
+        sheet_source=sheet_source,
+    )
+
+
+def read_mapper_workbook(path: str) -> Tuple[List[MappedPort], List[MappedPort]]:
+    wb = load_workbook(path, read_only=True, data_only=False)
+    if "Filled" not in wb.sheetnames:
+        raise ValueError("Data Jack Mapper workbook must contain a 'Filled' sheet.")
+
+    filled_rows = worksheet_rows_as_dicts(wb["Filled"])
+    if filled_rows and "Interface" not in filled_rows[0]:
+        raise ValueError("Mapper 'Filled' sheet is missing the Interface column.")
+    if filled_rows and "BracketedJack" not in filled_rows[0]:
+        raise ValueError("Mapper 'Filled' sheet is missing the BracketedJack column.")
+
+    filled = [parse_mapper_record(r, "Filled") for r in filled_rows]
+    unfilled: List[MappedPort] = []
+    if "Unfilled" in wb.sheetnames:
+        unfilled = [parse_mapper_record(r, "Unfilled") for r in worksheet_rows_as_dicts(wb["Unfilled"])]
+    wb.close()
+    return filled, unfilled
+
+
+# ---------------------------------------------------------------------------
+# VLAN templates learned from OLD source ports
+# ---------------------------------------------------------------------------
+
+
+def build_vlan_templates(old_ports: List[OldPort], vlan_names: Dict[int, str]) -> List[dict]:
+    grouped: Dict[Tuple[int, str], List[OldPort]] = collections.defaultdict(list)
+    observed_vlans: set[int] = set()
+
+    for p in old_ports:
+        if p.access_vlan is None:
+            continue
+        observed_vlans.add(int(p.access_vlan))
+        if p.config_hash:
+            grouped[(int(p.access_vlan), p.config_hash)].append(p)
+
+    templates: List[dict] = []
+    per_vlan_seq: Dict[int, int] = collections.defaultdict(int)
+
+    for (vlan, h), ports in sorted(grouped.items(), key=lambda item: (item[0][0], item[0][1])):
+        per_vlan_seq[vlan] += 1
+        seq = per_vlan_seq[vlan]
+        tid = f"V{vlan}-{seq:02d}"
+        name = vlan_names.get(vlan, "")
+        cfg = ports[0].config_no_desc if ports else ""
+        templates.append({
+            "Template_ID": tid,
+            "Display": f"{tid} | {vlan} - {name}",
+            "VLAN": vlan,
+            "VLAN_Name": name,
+            "Config_NoDesc": cfg,
+            "Config_Hash": h,
+            "Observed_Count": len(ports),
+            "Source_Interfaces": ", ".join(f"{p.source_device}:{p.interface}" for p in ports[:20]),
+            "Notes": "Learned from old interface config",
+        })
+
+    all_vlans = set(vlan_names) | observed_vlans
+    with_template = {int(t["VLAN"]) for t in templates}
+    for vlan in sorted(all_vlans):
+        if vlan in with_template:
+            continue
+        tid = f"V{vlan}-00"
+        name = vlan_names.get(vlan, "")
+        templates.append({
+            "Template_ID": tid,
+            "Display": f"{tid} | {vlan} - {name}",
+            "VLAN": vlan,
+            "VLAN_Name": name,
+            "Config_NoDesc": "",
+            "Config_Hash": "",
+            "Observed_Count": 0,
+            "Source_Interfaces": "",
+            "Notes": "VLAN inventory placeholder; no matching access-port template observed",
+        })
+
+    return sorted(templates, key=lambda t: (int(t["VLAN"]), nz(t["Template_ID"])))
+
+
+def template_lookup_maps(templates: List[dict]) -> Tuple[Dict[Tuple[int, str], dict], Dict[int, dict]]:
+    exact: Dict[Tuple[int, str], dict] = {}
+    by_vlan: Dict[int, dict] = {}
+    for t in templates:
+        vlan = safe_int(t.get("VLAN"))
+        if vlan is None:
+            continue
+        h = nz(t.get("Config_Hash"))
+        if h and (vlan, h) not in exact:
+            exact[(vlan, h)] = t
+        if vlan not in by_vlan:
+            by_vlan[vlan] = t
+    return exact, by_vlan
+
+
+# ---------------------------------------------------------------------------
+# Matching / workbook rows
+# ---------------------------------------------------------------------------
+
+
+def old_port_quality_key(port: OldPort) -> tuple:
+    """Best source record first when a jack is duplicated on the old side."""
+    return (
+        1 if port.config_no_desc else 0,
+        1 if strip_jack_from_desc(port.description) else 0,
+        1 if nz(port.status).lower() == "connected" else 0,
+        -len(port.interface),
+        port.source_device,
+        port.interface,
+    )
+
+
+def build_matches(
+    mapped_filled: List[MappedPort],
+    old_ports: List[OldPort],
+    templates: List[dict],
+) -> Tuple[List[dict], List[dict], List[dict], List[dict], List[dict]]:
+    old_by_jack: Dict[int, List[OldPort]] = collections.defaultdict(list)
+    for p in old_ports:
+        if p.jack_key is not None:
+            old_by_jack[int(p.jack_key)].append(p)
+
+    for key in old_by_jack:
+        old_by_jack[key].sort(key=old_port_quality_key, reverse=True)
+
+    new_counts = collections.Counter(p.jack_key for p in mapped_filled if p.jack_key is not None)
+    old_counts = collections.Counter(p.jack_key for p in old_ports if p.jack_key is not None)
+    exact_tpl, by_vlan_tpl = template_lookup_maps(templates)
+
+    port_config_rows: List[dict] = []
+    conflicts: List[dict] = []
+    matched_old_ids: set[Tuple[str, str]] = set()
+
+    for mp in sorted(mapped_filled, key=lambda p: (interface_sort_key(p.interface), p.jack_key or 10**9)):
+        candidates = old_by_jack.get(mp.jack_key, []) if mp.jack_key is not None else []
+        old = candidates[0] if candidates else None
+        if old:
+            matched_old_ids.add((old.source_device, old.interface))
+
+        old_vlan = old.access_vlan if old else None
+        desired_desc = mp.mapper_desc or (strip_jack_from_desc(old.description) if old else "")
+
+        tpl = None
+        if old and old_vlan is not None:
+            if old.config_hash:
+                tpl = exact_tpl.get((int(old_vlan), old.config_hash))
+            if tpl is None:
+                tpl = by_vlan_tpl.get(int(old_vlan))
+        vlan_template_display = nz(tpl.get("Display")) if tpl else ""
+
+        mapping_status = "MATCHED" if old else ("NO JACK ON NEW MAPPING" if mp.jack_key is None else "NO OLD MATCH")
+        if mp.jack_key is not None and (new_counts[mp.jack_key] > 1 or old_counts[mp.jack_key] > 1):
+            mapping_status = "DUPLICATE JACK — REVIEW"
+
+        row = {
+            "New Interface": mp.interface,
+            "Data Jack": normalized_jack(mp.bracketed_jack),
+            "Old Interface": old.interface if old else "",
+            "Source Device": old.source_device if old else "",
+            "Desc Prefix": "",
+            "Description": desired_desc,
+            "Desc Suffix": "",
+            "VLAN Template": vlan_template_display,
+            "Old Description": old.description if old else "",
+            "Old Config No Description": old.config_no_desc if old else "",
+            "Old Operational Status": old.status if old else "",
+            "Default Config": "No",
+            "Target VLAN": old_vlan if old_vlan is not None else "",
+            "Desired Description (Auto)": "",     # formula written later
+            "Template Config": "",                # formula written later
+            "Config To Apply": "",                # formula written later
+            "Old Access VLAN": old_vlan if old_vlan is not None else "",
+            "Old Voice VLAN": old.voice_vlan if old and old.voice_vlan is not None else "",
+            "Old Mode": old.mode if old else "",
+            "Old Native VLAN": old.native_vlan if old else "",
+            "Old Allowed VLANs": old.allowed_vlans if old else "",
+            "Old Duplex": old.duplex if old else "",
+            "Old Speed": old.speed if old else "",
+            "Old Media Type": old.media_type if old else "",
+            "Mapper Stack": mp.stack,
+            "Mapper Member": mp.member,
+            "Mapper Port": mp.port,
+            "Mapper Side": mp.side,
+            "Mapper Panel": mp.panel,
+            "Mapping Status": mapping_status,
+            "New Jack Duplicate?": "Yes" if mp.jack_key is not None and new_counts[mp.jack_key] > 1 else "No",
+            "Old Jack Duplicate?": "Yes" if mp.jack_key is not None and old_counts[mp.jack_key] > 1 else "No",
+            "Notes": "",
+            "_JackKey": mp.jack_key if mp.jack_key is not None else "",
+            "_Interface Sort": interface_sort_key(mp.interface),
+        }
+        port_config_rows.append(row)
+
+        if mapping_status != "MATCHED":
+            conflicts.append(dict(row))
+
+    old_unmapped: List[dict] = []
+    old_no_jack: List[dict] = []
+    mapped_keys = {p.jack_key for p in mapped_filled if p.jack_key is not None}
+
+    for old in sorted(old_ports, key=lambda p: (p.source_device, interface_sort_key(p.interface))):
+        base = {
+            "Source Device": old.source_device,
+            "Old Interface": old.interface,
+            "Data Jack": normalized_jack(old.jack_key) if old.jack_key is not None else "",
+            "Old Description": old.description,
+            "Old Operational Status": old.status,
+            "Old Access VLAN": old.access_vlan if old.access_vlan is not None else "",
+            "Old Voice VLAN": old.voice_vlan if old.voice_vlan is not None else "",
+            "Old Mode": old.mode,
+            "Old Native VLAN": old.native_vlan,
+            "Old Allowed VLANs": old.allowed_vlans,
+            "Old Config No Description": old.config_no_desc,
+            "Config Hash": old.config_hash,
+            "Reason": "",
+        }
+        if old.jack_key is None:
+            base["Reason"] = "No detectable data jack in old description"
+            old_no_jack.append(base)
+        elif old.jack_key not in mapped_keys:
+            base["Reason"] = "Old jack is not present in mapper Filled sheet"
+            old_unmapped.append(base)
+
+    # Collision summary across union of known jack keys.
+    collisions: List[dict] = []
+    all_keys = sorted(set(new_counts) | set(old_counts))
+    for key in all_keys:
+        n = int(new_counts.get(key, 0))
+        o = int(old_counts.get(key, 0))
+        collisions.append({
+            "Data Jack": normalized_jack(key),
+            "Jack Key": key,
+            "Count New Mapper": n,
+            "Count Old Collector": o,
+            "Status": "OK" if n == 1 and o == 1 else "REVIEW",
+        })
+
+    return port_config_rows, old_unmapped, old_no_jack, conflicts, collisions
+
+
+# ---------------------------------------------------------------------------
+# Excel writer helpers
+# ---------------------------------------------------------------------------
+
+HEADER_FILL = PatternFill("solid", fgColor="D9E1F2")
+INPUT_FILL = PatternFill("solid", fgColor="FFF2CC")
+REFERENCE_FILL = PatternFill("solid", fgColor="E7E6E6")
+FORMULA_FILL = PatternFill("solid", fgColor="DDEBF7")
+ALERT_FILL = PatternFill("solid", fgColor="FFC7CE")
+GOOD_FILL = PatternFill("solid", fgColor="C6EFCE")
+
+
+def style_header(ws) -> None:
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+        cell.fill = HEADER_FILL
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+
+
+def auto_width(ws, min_w: int = 8, max_w: int = 55) -> None:
+    widths: Dict[int, int] = {}
+    for row in ws.iter_rows(min_row=1, max_row=min(ws.max_row, 250)):
+        for cell in row:
+            value = cell.value
+            if value is None:
+                continue
+            # Don't let multiline configs make columns enormous.
+            text = str(value)
+            if "\n" in text:
+                sample = max((len(x) for x in text.splitlines()[:10]), default=0)
+            else:
+                sample = len(text)
+            widths[cell.column] = max(widths.get(cell.column, 0), sample)
+    for idx, width in widths.items():
+        ws.column_dimensions[get_column_letter(idx)].width = max(min_w, min(max_w, width + 2))
+
+
+def write_table_sheet(wb: Workbook, title: str, rows: List[dict], columns: Optional[List[str]] = None) -> Any:
+    ws = wb.create_sheet(title)
+    if columns is None:
+        columns = list(rows[0].keys()) if rows else []
+    if not columns:
+        ws.append(["No data"])
+        style_header(ws)
+        return ws
+    ws.append(columns)
+    for row in rows:
+        ws.append([row.get(c, "") for c in columns])
+    style_header(ws)
+    auto_width(ws)
+    return ws
+
+
+def set_defined_name(wb: Workbook, name: str, sheet_name: str, ref: str) -> None:
+    attr = f"'{sheet_name}'!{ref}"
+    try:
+        wb.defined_names.delete(name)
+    except Exception:
+        pass
+    wb.defined_names.add(DefinedName(name=name, attr_text=attr))
+
+
+def excel_cell(row: int, col: int, abs_col: bool = False) -> str:
+    letter = get_column_letter(col)
+    if abs_col:
+        letter = "$" + letter
+    return f"{letter}{row}"
+
+
+def color_columns(ws, header_map: Dict[str, int], names: Iterable[str], fill: PatternFill) -> None:
+    for name in names:
+        col = header_map.get(name)
+        if not col:
+            continue
+        for row in range(2, max(ws.max_row, 2) + 1):
+            ws.cell(row, col).fill = fill
+
+
+def add_duplicate_jack_cf(ws, jack_col: int, start_row: int, end_row: int) -> None:
+    if end_row < start_row:
+        return
+    letter = get_column_letter(jack_col)
+    rng = f"{letter}{start_row}:{letter}{end_row}"
+    formula = f'AND({letter}{start_row}<>"",COUNTIF(${letter}:${letter},{letter}{start_row})>1)'
+    ws.conditional_formatting.add(rng, FormulaRule(formula=[formula], fill=ALERT_FILL))
+
+
+# ---------------------------------------------------------------------------
+# Workbook build
+# ---------------------------------------------------------------------------
+
+PORT_CONFIG_COLUMNS = [
+    "New Interface",
+    "Data Jack",
+    "Old Interface",
+    "Source Device",
+    "Desc Prefix",
+    "Description",
+    "Desc Suffix",
+    "VLAN Template",
+    "Old Description",
+    "Old Config No Description",
+    "Old Operational Status",
+    "Default Config",
+    "Target VLAN",
+    "Desired Description (Auto)",
+    "Template Config",
+    "Config To Apply",
+    "Old Access VLAN",
+    "Old Voice VLAN",
+    "Old Mode",
+    "Old Native VLAN",
+    "Old Allowed VLANs",
+    "Old Duplex",
+    "Old Speed",
+    "Old Media Type",
+    "Mapper Stack",
+    "Mapper Member",
+    "Mapper Port",
+    "Mapper Side",
+    "Mapper Panel",
+    "Mapping Status",
+    "New Jack Duplicate?",
+    "Old Jack Duplicate?",
+    "Notes",
+    "_JackKey",
+    "_Interface Sort",
+]
+
+
+def build_vlan_creation_rows(
+    vlan_names: Dict[int, str],
+    port_config_rows: List[dict],
+) -> List[dict]:
+    usage = collections.Counter()
+    for row in port_config_rows:
+        vlan = safe_int(row.get("Old Access VLAN"))
+        if vlan is not None:
+            usage[vlan] += 1
+
+    all_vlans = sorted(set(vlan_names) | set(usage))
+    rows: List[dict] = []
+    for vlan in all_vlans:
+        name = vlan_names.get(vlan, "")
+        cmd = f"vlan {vlan}\n"
+        if name:
+            cmd += f" name {name}\n"
+        cmd += "exit"
+        rows.append({
+            "VLAN": vlan,
+            "VLAN Name": name,
+            "Mapped Port Count": int(usage.get(vlan, 0)),
+            "Used by Mapped Ports?": "Yes" if usage.get(vlan, 0) else "No",
+            "VLAN Create Command": cmd,
+            "Notes": "",
+        })
+    return rows
+
+
+def build_readme_rows() -> List[dict]:
+    return [
+        {"Step": 1, "What to do": "Select the Data Jack Mapper workbook", "Details": "The Filled sheet defines NEW destination Interface ↔ Data Jack assignments."},
+        {"Step": 2, "What to do": "Select a Universal Collector device_collection JSON/TXT", "Details": "Bridge validates the Universal Collector schema, then discovers the show commands it understands from commands[]. The collector profile name does not matter."},
+        {"Step": 3, "What to do": "Run Bridge", "Details": "Bridge normalizes jack numbers and joins OLD source ports to NEW destination ports by Data Jack."},
+        {"Step": 4, "What to do": "Review Port Config", "Details": "Yellow cells are intended inputs. Blue cells are formula-driven. Gray cells are source/reference data."},
+        {"Step": 5, "What to do": "Review conflicts before using commands", "Details": "Duplicate or unmatched jacks are intentionally surfaced instead of silently guessed."},
+        {"Step": 6, "What to do": "Use VLAN Creation for pre-stage planning", "Details": "Filter to Used by Mapped Ports = Yes if you only want VLANs required by mapped destination ports."},
+        {"Step": 7, "What to do": "Check Collector Meta", "Details": "Confirm the schema version and matched commands. Optional missing commands are allowed; filtered/partial candidates are rejected rather than silently trusted."},
+        {"Step": 8, "What to do": "Validate before production use", "Details": "This workbook generates candidate configuration only. Review templates and commands against site standards before pasting."},
+    ]
+
+
+def build_bridge_workbook(mapper_path: str, collector_path: str, output_path: str, status_cb=print) -> None:
+    status_cb("Reading Data Jack Mapper workbook…")
+    mapped_filled, mapped_unfilled = read_mapper_workbook(mapper_path)
+    status_cb(f"  Mapper: {len(mapped_filled)} filled / {len(mapped_unfilled)} unfilled interfaces")
+
+    status_cb("Reading Universal Collector JSON…")
+    old_ports, vlan_names, metas = read_collector_json(collector_path, status_cb=status_cb)
+    status_cb(f"  Collector: {len(metas)} device collection(s), {len(old_ports)} physical interfaces")
+
+    status_cb("Building VLAN templates from old interface configurations…")
+    templates = build_vlan_templates(old_ports, vlan_names)
+
+    status_cb("Joining old ports to new mapped interfaces by Data Jack…")
+    port_rows, old_unmapped, old_no_jack, conflicts, collisions = build_matches(mapped_filled, old_ports, templates)
+
+    wb = Workbook()
+    wb.remove(wb.active)
+
+    # Read Me first.
+    readme = write_table_sheet(wb, "Read Me", build_readme_rows(), ["Step", "What to do", "Details"])
+    readme.column_dimensions["B"].width = 34
+    readme.column_dimensions["C"].width = 95
+    for row in readme.iter_rows(min_row=2):
+        for c in row:
+            c.alignment = Alignment(vertical="top", wrap_text=True)
+
+    # Port Config primary sheet.
+    ws = write_table_sheet(wb, "Port Config", port_rows, PORT_CONFIG_COLUMNS)
+    headers = {cell.value: cell.column for cell in ws[1]}
+    ws.freeze_panes = "A2"
+
+    # Color semantic groups.
+    color_columns(ws, headers, ["Desc Prefix", "Description", "Desc Suffix", "VLAN Template", "Default Config", "Notes"], INPUT_FILL)
+    color_columns(ws, headers, ["Target VLAN", "Desired Description (Auto)", "Template Config", "Config To Apply"], FORMULA_FILL)
+    color_columns(ws, headers, [
+        "Old Interface", "Source Device", "Old Description", "Old Config No Description", "Old Operational Status",
+        "Old Access VLAN", "Old Voice VLAN", "Old Mode", "Old Native VLAN", "Old Allowed VLANs",
+        "Old Duplex", "Old Speed", "Old Media Type", "Mapper Stack", "Mapper Member", "Mapper Port",
+        "Mapper Side", "Mapper Panel", "Mapping Status", "New Jack Duplicate?", "Old Jack Duplicate?",
+    ], REFERENCE_FILL)
+
+    # Hide helper columns.
+    for hidden_name in ["_JackKey", "_Interface Sort"]:
+        col = headers.get(hidden_name)
+        if col:
+            ws.column_dimensions[get_column_letter(col)].hidden = True
+
+    # VLAN Templates.
+    tpl_cols = ["Display", "Template_ID", "VLAN", "VLAN_Name", "Config_NoDesc", "Config_Hash", "Observed_Count", "Source_Interfaces", "Notes"]
+    tpl_ws = write_table_sheet(wb, "VLAN Templates", templates, tpl_cols)
+    for row in tpl_ws.iter_rows(min_row=2):
+        for c in row:
+            c.alignment = Alignment(vertical="top", wrap_text=True)
+    tpl_ws.column_dimensions[get_column_letter(tpl_cols.index("Config_NoDesc") + 1)].width = 55
+    tpl_ws.column_dimensions[get_column_letter(tpl_cols.index("Source_Interfaces") + 1)].width = 50
+
+    # Named range for template dropdown.
+    if templates:
+        display_col = tpl_cols.index("Display") + 1
+        set_defined_name(wb, "VLAN_Template_List", "VLAN Templates", f"${get_column_letter(display_col)}$2:${get_column_letter(display_col)}${len(templates)+1}")
+
+    # Formulas / validations in Port Config.
+    if port_rows:
+        max_row = len(port_rows) + 1
+        vlan_template_col = headers["VLAN Template"]
+        default_col = headers["Default Config"]
+
+        if templates:
+            dv_vlan = DataValidation(type="list", formula1="=VLAN_Template_List", allow_blank=True)
+            ws.add_data_validation(dv_vlan)
+            dv_vlan.add(f"{get_column_letter(vlan_template_col)}2:{get_column_letter(vlan_template_col)}{max(max_row, 2000)}")
+
+        dv_default = DataValidation(type="list", formula1='"No,Yes"', allow_blank=False)
+        ws.add_data_validation(dv_default)
+        dv_default.add(f"{get_column_letter(default_col)}2:{get_column_letter(default_col)}{max(max_row, 2000)}")
+
+        # Template lookup ranges.
+        tpl_display_col = tpl_cols.index("Display") + 1
+        tpl_vlan_col = tpl_cols.index("VLAN") + 1
+        tpl_cfg_col = tpl_cols.index("Config_NoDesc") + 1
+        tpl_last = len(templates) + 1
+        display_range = f"'VLAN Templates'!${get_column_letter(tpl_display_col)}$2:${get_column_letter(tpl_display_col)}${tpl_last}"
+        vlan_range = f"'VLAN Templates'!${get_column_letter(tpl_vlan_col)}$2:${get_column_letter(tpl_vlan_col)}${tpl_last}"
+        cfg_range = f"'VLAN Templates'!${get_column_letter(tpl_cfg_col)}$2:${get_column_letter(tpl_cfg_col)}${tpl_last}"
+
+        for r in range(2, max_row + 1):
+            c_new = excel_cell(r, headers["New Interface"])
+            c_pre = excel_cell(r, headers["Desc Prefix"])
+            c_desc = excel_cell(r, headers["Description"])
+            c_suf = excel_cell(r, headers["Desc Suffix"])
+            c_tpl = excel_cell(r, headers["VLAN Template"])
+            c_def = excel_cell(r, headers["Default Config"])
+            c_target_vlan = excel_cell(r, headers["Target VLAN"])
+            c_auto_desc = excel_cell(r, headers["Desired Description (Auto)"])
+            c_tpl_cfg = excel_cell(r, headers["Template Config"])
+
+            # Prefix + Description + Suffix only. Data Jack stays a separate reference.
+            ws.cell(r, headers["Desired Description (Auto)"]).value = (
+                f'=TRIM({c_pre}&IF(AND(LEN(TRIM({c_pre}))>0,LEN(TRIM({c_desc}))>0)," ","")&'
+                f'{c_desc}&IF(AND(LEN(TRIM({c_suf}))>0,OR(LEN(TRIM({c_pre}))>0,LEN(TRIM({c_desc}))>0))," ","")&{c_suf})'
+            )
+
+            if templates:
+                ws.cell(r, headers["Target VLAN"]).value = (
+                    f'=IFERROR(INDEX({vlan_range},MATCH({c_tpl},{display_range},0)),"")'
+                )
+                ws.cell(r, headers["Template Config"]).value = (
+                    f'=IFERROR(INDEX({cfg_range},MATCH({c_tpl},{display_range},0)),"")'
+                )
+            else:
+                ws.cell(r, headers["Target VLAN"]).value = ""
+                ws.cell(r, headers["Template Config"]).value = ""
+
+            # Candidate config for the NEW/destination interface.
+            ws.cell(r, headers["Config To Apply"]).value = (
+                f'=IF(LEN(TRIM({c_new}))=0,"",'
+                f'IF({c_def}="Yes","default interface "&{c_new}&CHAR(10),"")&'
+                f'"interface "&{c_new}&CHAR(10)&'
+                f'IF(LEN(TRIM({c_auto_desc}))>0," description "&{c_auto_desc}&CHAR(10),"")&'
+                f'IF(LEN(TRIM({c_tpl_cfg}))>0,{c_tpl_cfg}&CHAR(10),"")&'
+                f'"exit")'
+            )
+
+        add_duplicate_jack_cf(ws, headers["Data Jack"], 2, max(max_row, 2000))
+
+        # Red flag mapping status; green matched.
+        status_col = get_column_letter(headers["Mapping Status"])
+        status_rng = f"{status_col}2:{status_col}{max_row}"
+        ws.conditional_formatting.add(status_rng, FormulaRule(formula=[f'{status_col}2="MATCHED"'], fill=GOOD_FILL))
+        ws.conditional_formatting.add(status_rng, FormulaRule(formula=[f'AND({status_col}2<>"",{status_col}2<>"MATCHED")'], fill=ALERT_FILL))
+
+    # Strong widths / wraps for important config columns.
+    for name, width in {
+        "Old Description": 42,
+        "Old Config No Description": 54,
+        "Template Config": 54,
+        "Config To Apply": 60,
+        "Description": 34,
+        "VLAN Template": 34,
+        "Notes": 30,
+    }.items():
+        col = headers.get(name)
+        if col:
+            ws.column_dimensions[get_column_letter(col)].width = width
+    for name in ["Old Config No Description", "Template Config", "Config To Apply"]:
+        col = headers.get(name)
+        if col:
+            for r in range(2, ws.max_row + 1):
+                ws.cell(r, col).alignment = Alignment(vertical="top", wrap_text=True)
+                ws.cell(r, col).font = Font(name="Consolas", size=9)
+
+    # VLAN Creation.
+    vlan_creation = build_vlan_creation_rows(vlan_names, port_rows)
+    vc_ws = write_table_sheet(wb, "VLAN Creation", vlan_creation, ["VLAN", "VLAN Name", "Mapped Port Count", "Used by Mapped Ports?", "VLAN Create Command", "Notes"])
+    cmd_col = 5
+    vc_ws.column_dimensions[get_column_letter(cmd_col)].width = 42
+    for r in range(2, vc_ws.max_row + 1):
+        vc_ws.cell(r, cmd_col).alignment = Alignment(vertical="top", wrap_text=True)
+        vc_ws.cell(r, cmd_col).font = Font(name="Consolas", size=9)
+
+    # Diagnostics / audit sheets.
+    old_cols = [
+        "Source Device", "Old Interface", "Data Jack", "Old Description", "Old Operational Status",
+        "Old Access VLAN", "Old Voice VLAN", "Old Mode", "Old Native VLAN", "Old Allowed VLANs",
+        "Old Config No Description", "Config Hash", "Reason",
+    ]
+    old_unmapped_ws = write_table_sheet(wb, "Old Unmapped", old_unmapped, old_cols)
+    old_nojack_ws = write_table_sheet(wb, "Old No Jack", old_no_jack, old_cols)
+    for target_ws in [old_unmapped_ws, old_nojack_ws]:
+        if target_ws.max_column >= old_cols.index("Old Config No Description") + 1:
+            c = old_cols.index("Old Config No Description") + 1
+            target_ws.column_dimensions[get_column_letter(c)].width = 55
+            for r in range(2, target_ws.max_row + 1):
+                target_ws.cell(r, c).alignment = Alignment(vertical="top", wrap_text=True)
+                target_ws.cell(r, c).font = Font(name="Consolas", size=9)
+
+    unfilled_rows = [{
+        "New Interface": p.interface,
+        "Mapper Stack": p.stack,
+        "Mapper Member": p.member,
+        "Mapper Port": p.port,
+        "Reserved": p.reserved,
+        "Mapper Side": p.side,
+        "Mapper Panel": p.panel,
+    } for p in sorted(mapped_unfilled, key=lambda x: interface_sort_key(x.interface))]
+    write_table_sheet(wb, "New Unfilled", unfilled_rows, ["New Interface", "Mapper Stack", "Mapper Member", "Mapper Port", "Reserved", "Mapper Side", "Mapper Panel"])
+
+    conflict_cols = [c for c in PORT_CONFIG_COLUMNS if not c.startswith("_")]
+    conf_ws = write_table_sheet(wb, "Conflicts", conflicts, conflict_cols)
+    if conflicts:
+        for row in conf_ws.iter_rows(min_row=2):
+            for c in row:
+                c.fill = ALERT_FILL
+
+    write_table_sheet(wb, "Collisions", collisions, ["Data Jack", "Jack Key", "Count New Mapper", "Count Old Collector", "Status"])
+
+    meta_rows = [{
+        "Source Device": m.source_device,
+        "Device Name": m.device_name,
+        "Hostname": m.hostname,
+        "IP": m.ip,
+        "Location": m.location,
+        "Role": m.role,
+        "Collector Version": m.collector_version,
+        "Profile": m.profile_name,
+        "Collection ID": m.collection_id,
+        "Connection Status": m.connection_status,
+        "Command Count": m.command_count,
+        "Schema Name": m.schema_name,
+        "Schema Version": m.schema_version,
+        "Document Type": m.document_type,
+        "Running Config Command": m.running_config_command,
+        "Interface Status Command": m.interface_status_command,
+        "Interface Description Command": m.interface_description_command,
+        "VLAN Command": m.vlan_command,
+        "Missing Optional Capabilities": m.missing_optional,
+        "Rejected Command Candidates": m.rejected_candidates,
+        "Ignored Command Count": m.ignored_command_count,
+        "Schema Warnings": m.schema_warnings,
+    } for m in metas]
+    meta_ws = write_table_sheet(wb, "Collector Meta", meta_rows, [
+        "Source Device", "Device Name", "Hostname", "IP", "Location", "Role", "Collector Version",
+        "Profile", "Collection ID", "Connection Status", "Command Count", "Schema Name", "Schema Version",
+        "Document Type", "Running Config Command", "Interface Status Command", "Interface Description Command",
+        "VLAN Command", "Missing Optional Capabilities", "Rejected Command Candidates", "Ignored Command Count",
+        "Schema Warnings",
+    ])
+    for row in meta_ws.iter_rows(min_row=2):
+        for c in row:
+            c.alignment = Alignment(vertical="top", wrap_text=True)
+
+    # Put primary work surface immediately after Read Me.
+    wb._sheets = [wb["Read Me"], wb["Port Config"], wb["VLAN Creation"], wb["VLAN Templates"],
+                  wb["Conflicts"], wb["Collisions"], wb["Old Unmapped"], wb["Old No Jack"],
+                  wb["New Unfilled"], wb["Collector Meta"]]
+
+    # Workbook calc settings: recalc formulas on open.
+    try:
+        wb.calculation.fullCalcOnLoad = True
+        wb.calculation.forceFullCalc = True
+        wb.calculation.calcMode = "auto"
+    except Exception:
+        pass
+
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(output)
+
+    matched_count = sum(1 for row in port_rows if row.get("Mapping Status") == "MATCHED")
+    status_cb(f"Done — saved: {output}")
+    status_cb(f"Matched {matched_count}/{len(port_rows)} mapped destination ports; {len(conflicts)} row(s) need review.")
+
+
+# ---------------------------------------------------------------------------
+# GUI
+# ---------------------------------------------------------------------------
+
+
+class BridgeGUI(tk.Tk):
+    def __init__(self) -> None:
+        super().__init__()
+        self.title(APP_TITLE)
+        self.geometry("980x470")
+        self.minsize(880, 430)
+
+        self.mapper_var = tk.StringVar()
+        self.collector_var = tk.StringVar()
+        self.output_var = tk.StringVar()
+
+        self.columnconfigure(1, weight=1)
+        pad = {"padx": 10, "pady": 7}
+
+        intro = (
+            "Migration flow: OLD/live Universal Collector JSON  →  match by Data Jack  →  "
+            "NEW Data Jack Mapper interfaces"
+        )
+        ttk.Label(self, text=intro, font=("Segoe UI", 10, "bold"), wraplength=930).grid(
+            row=0, column=0, columnspan=3, sticky="w", padx=10, pady=(12, 8)
+        )
+
+        ttk.Label(self, text="Data Jack Mapper workbook (.xlsx)").grid(row=1, column=0, sticky="w", **pad)
+        ttk.Entry(self, textvariable=self.mapper_var).grid(row=1, column=1, sticky="ew", **pad)
+        ttk.Button(self, text="Browse…", command=self.browse_mapper).grid(row=1, column=2, **pad)
+
+        ttk.Label(self, text="Universal Collector JSON (.json/.txt)").grid(row=2, column=0, sticky="w", **pad)
+        ttk.Entry(self, textvariable=self.collector_var).grid(row=2, column=1, sticky="ew", **pad)
+        ttk.Button(self, text="Browse…", command=self.browse_collector).grid(row=2, column=2, **pad)
+
+        ttk.Label(self, text="Output workbook (.xlsx)").grid(row=3, column=0, sticky="w", **pad)
+        ttk.Entry(self, textvariable=self.output_var).grid(row=3, column=1, sticky="ew", **pad)
+        ttk.Button(self, text="Save as…", command=self.browse_output).grid(row=3, column=2, **pad)
+
+        self.run_btn = ttk.Button(self, text="Run Bridge v8", command=self.run_bridge)
+        self.run_btn.grid(row=4, column=1, sticky="e", padx=10, pady=(4, 10))
+
+        ttk.Label(self, text="Status").grid(row=5, column=0, sticky="nw", padx=10)
+        self.status = tk.Text(self, height=13, wrap="word")
+        self.status.grid(row=5, column=1, columnspan=2, sticky="nsew", padx=10, pady=(0, 10))
+        self.rowconfigure(5, weight=1)
+        self.status.configure(state="disabled")
+
+    def log(self, message: str) -> None:
+        self.status.configure(state="normal")
+        self.status.insert("end", str(message) + "\n")
+        self.status.see("end")
+        self.status.configure(state="disabled")
+        self.update_idletasks()
+
+    def browse_mapper(self) -> None:
+        p = filedialog.askopenfilename(
+            title="Select Data Jack Mapper workbook",
+            filetypes=[("Excel workbook", "*.xlsx"), ("All files", "*.*")],
+        )
+        if p:
+            self.mapper_var.set(p)
+            if not self.output_var.get().strip():
+                self.output_var.set(str(Path(p).with_name("Bridge_Output_v8.xlsx")))
+
+    def browse_collector(self) -> None:
+        p = filedialog.askopenfilename(
+            title="Select Universal Collector collection",
+            filetypes=[("JSON / TXT", "*.json *.txt"), ("JSON", "*.json"), ("Text", "*.txt"), ("All files", "*.*")],
+        )
+        if p:
+            self.collector_var.set(p)
+
+    def browse_output(self) -> None:
+        p = filedialog.asksaveasfilename(
+            title="Save Bridge output workbook",
+            defaultextension=".xlsx",
+            initialfile="Bridge_Output_v8.xlsx",
+            filetypes=[("Excel workbook", "*.xlsx")],
+        )
+        if p:
+            self.output_var.set(p)
+
+    def run_bridge(self) -> None:
+        mapper = self.mapper_var.get().strip()
+        collector = self.collector_var.get().strip()
+        output = self.output_var.get().strip()
+
+        self.status.configure(state="normal")
+        self.status.delete("1.0", "end")
+        self.status.configure(state="disabled")
+
+        if not mapper or not collector or not output:
+            messagebox.showwarning("Missing input", "Select the mapper workbook, collector JSON, and output workbook.")
+            return
+
+        self.run_btn.configure(state="disabled")
+        try:
+            build_bridge_workbook(mapper, collector, output, status_cb=self.log)
+            messagebox.showinfo("Bridge v8", f"Workbook created successfully:\n{output}")
+        except Exception as exc:
+            self.log("ERROR: " + str(exc))
+            self.log(traceback.format_exc())
+            messagebox.showerror("Bridge v8 error", str(exc))
+        finally:
+            self.run_btn.configure(state="normal")
+
+
+if __name__ == "__main__":
+    BridgeGUI().mainloop()
